@@ -1878,7 +1878,7 @@ bool runScenario9()
                     "Corr Before: " + std::to_string(corrBefore) + " -> After: " + std::to_string(corrAfter) +
                     ", Side Attenuation: " + std::to_string(energyBefore - energyAfter) + " dB");
 
-    // 7. SpectrumAnalyzer Continuous Sine Stability Check (No 21 Hz Flicker Drop)
+    // 7. SpectrumAnalyzer Continuous Sine Stability Check (No 21 Hz Flicker Drop, Deterministic Timestamps)
     {
         auto sineProc = std::make_unique<QiviFrequencyAudioProcessor>();
         sineProc->prepareToPlay(sr, 128);
@@ -1893,10 +1893,11 @@ bool runScenario9()
         juce::MidiBuffer sMidi;
         double sPhase = 0.0;
         const double dPh = twoPi * 1000.0 / sr;
+        juce::int64 simNowMs = 1000;
 
         auto pumpOne60HzFrame = [&]()
         {
-            // 6 blocks x 128 samples = 768 samples (~16ms at 48kHz).
+            // 6 blocks x 128 samples = 768 samples (16ms at 48kHz).
             // Since FFT size is 2048, ~2 of every 3 UI frames receive hasNewData == false!
             for (int blk = 0; blk < 6; ++blk)
             {
@@ -1910,15 +1911,15 @@ bool runScenario9()
                 }
                 sineProc->processBlock(sBuf, sMidi);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
-            sineAnalyzer->updateFftData(sineProc->getFftPostQueue(), sineProc->getFftPreQueue());
+            simNowMs += 16;
+            sineAnalyzer->updateFftData(sineProc->getFftPostQueue(), sineProc->getFftPreQueue(), simNowMs);
         };
 
-        // Warm up analyzer to steady state (~320 ms)
+        // Warm up analyzer to steady state (320 ms simulated)
         for (int f = 0; f < 20; ++f)
             pumpOne60HzFrame();
 
-        // Measure across 25 consecutive 60Hz frames (~400 ms)
+        // Measure across 25 consecutive 60Hz frames (400 ms simulated)
         float minLvl = 100.0f;
         float maxLvl = -200.0f;
         for (int f = 0; f < 25; ++f)
@@ -1930,15 +1931,15 @@ bool runScenario9()
         }
         float rippleDb = maxLvl - minLvl;
 
-        // Verify clean gravity decay after audio stops for > 200ms
-        for (int f = 0; f < 16; ++f)
+        // Verify clean gravity decay down to -100 dB floor after stopping audio for > 250 ms
+        for (int f = 0; f < 240; ++f)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(16));
-            sineAnalyzer->updateFftData(sineProc->getFftPostQueue(), sineProc->getFftPreQueue());
+            simNowMs += 16;
+            sineAnalyzer->updateFftData(sineProc->getFftPostQueue(), sineProc->getFftPreQueue(), simNowMs);
         }
         float decayedLvl = sineAnalyzer->getPostLevelAtFrequency(1000.0f);
 
-        bool passStability = (minLvl > -20.0f && rippleDb < 1.0f && decayedLvl < minLvl - 1.5f);
+        bool passStability = (minLvl > -20.0f && rippleDb < 1.0f && decayedLvl <= -95.0f);
         if (!passStability) overallPass = false;
         printResultLine("SpectrumAnalyzer Continuous Sine Stability (No 21Hz Flicker)", passStability,
                         "Min: " + std::to_string(minLvl) + " dB, Max: " + std::to_string(maxLvl) +

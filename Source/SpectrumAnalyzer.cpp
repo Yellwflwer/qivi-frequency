@@ -20,7 +20,7 @@ SpectrumAnalyzer::SpectrumAnalyzer()
     smoothedSidePow.fill(0.0f);
     lastPhaseUpdateTime = juce::Time::currentTimeMillis();
 
-    lastUpdateTime = juce::Time::currentTimeMillis();
+    lastUpdateTime = -1;
 }
 
 void SpectrumAnalyzer::processQueue(SPSCQueue<FFTBlock, 16>& queue,
@@ -64,10 +64,10 @@ void SpectrumAnalyzer::processQueue(SPSCQueue<FFTBlock, 16>& queue,
             currentMags[static_cast<size_t>(i)] = db;
         }
     }
-    else if ((now - lastDataTime) > 120)
+    else if ((now - lastDataTime) > 250)
     {
-        // Only clear target floor after >120ms without new FFT blocks (DAW stopped),
-        // preventing 21Hz flicker during normal ~46ms gaps between 2048-sample FFT blocks!
+        // Only clear target floor after >250ms without new FFT blocks (DAW stopped),
+        // safe for large DAW buffers (2048-4096 samples) and high CPU load while preventing 21Hz flicker!
         currentMags.fill(-100.0f);
     }
 
@@ -120,10 +120,14 @@ void SpectrumAnalyzer::processQueue(SPSCQueue<FFTBlock, 16>& queue,
     isSilentFlag = !anyAboveFloor;
 }
 
-void SpectrumAnalyzer::updateFftData(SPSCQueue<FFTBlock, 16>& postQueue, SPSCQueue<FFTBlock, 16>& preQueue)
+void SpectrumAnalyzer::updateFftData(SPSCQueue<FFTBlock, 16>& postQueue,
+                                     SPSCQueue<FFTBlock, 16>& preQueue,
+                                     juce::int64 nowMs)
 {
-    auto now = juce::Time::currentTimeMillis();
-    float dt = juce::jlimit(0.001f, 0.1f, static_cast<float>(now - lastUpdateTime) / 1000.0f);
+    const juce::int64 now = (nowMs >= 0) ? nowMs : juce::Time::currentTimeMillis();
+    const float dt = (lastUpdateTime >= 0 && now >= lastUpdateTime)
+        ? juce::jlimit(0.001f, 0.1f, static_cast<float>(now - lastUpdateTime) / 1000.0f)
+        : 0.016f;
     lastUpdateTime = now;
 
     processQueue(postQueue, postFftData, postCurrentMagnitudes, postSmoothedMagnitudes,

@@ -21,7 +21,7 @@ public:
 
     SpectrumAnalyzer();
 
-    void updateFftData(SPSCQueue<FFTBlock, 16>& postQueue, SPSCQueue<FFTBlock, 16>& preQueue);
+    void updateFftData(SPSCQueue<FFTBlock, 16>& postQueue, SPSCQueue<FFTBlock, 16>& preQueue, juce::int64 nowMs = -1);
     void updatePhaseData(SPSCQueue<StereoFFTBlock, 16>& phaseQueue);
 
     bool hasActiveSignal() const noexcept;
@@ -100,7 +100,7 @@ private:
     float sampleRate = 44100.0f;
     float decayRateDbPerSec = 30.0f; // Smooth natural gravity decay (FabFilter ballistics)
     float tiltSlopeDbPerOct = 4.5f;
-    juce::int64 lastUpdateTime = 0;
+    juce::int64 lastUpdateTime = -1;
 
     // UI Render Caches (Zero-allocation path and frequency caches)
     static constexpr int numDisplayPoints = 160;
