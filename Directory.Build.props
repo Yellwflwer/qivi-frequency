@@ -1,0 +1,28 @@
+<Project>
+  <PropertyGroup>
+    <TrackFileAccess>false</TrackFileAccess>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <MinimalRebuildFromTracking>false</MinimalRebuildFromTracking>
+    </ClCompile>
+    <ResourceCompile>
+      <MinimalRebuildFromTracking>false</MinimalRebuildFromTracking>
+    </ResourceCompile>
+    <Link>
+      <MinimalRebuildFromTracking>false</MinimalRebuildFromTracking>
+    </Link>
+    <Lib>
+      <MinimalRebuildFromTracking>false</MinimalRebuildFromTracking>
+    </Lib>
+    <CustomBuild>
+      <MinimalRebuildFromTracking>false</MinimalRebuildFromTracking>
+    </CustomBuild>
+    <Midl>
+      <MinimalRebuildFromTracking>false</MinimalRebuildFromTracking>
+    </Midl>
+    <Manifest>
+      <MinimalRebuildFromTracking>false</MinimalRebuildFromTracking>
+    </Manifest>
+  </ItemDefinitionGroup>
+</Project>

@@ -1,0 +1,22 @@
+# Build & IDE outputs
+build/
+out/
+.vs/
+*.user
+*.suo
+*.sln
+*.slnx
+*.vcxproj
+*.vcxproj.filters
+*_artefacts/
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+build_out.txt
+test_output.txt
+
+# Local exported / packaged binaries
+Export/
+Release_Package/
+*.zip

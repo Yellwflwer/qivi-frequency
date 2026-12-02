@@ -1,0 +1,166 @@
+name: Build & Release QIVI Frequency
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag/version name (e.g. v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (VST3)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Release
+        run: cmake --build build --config Release --parallel
+
+      - name: Run Automated Test Suite
+        shell: pwsh
+        run: |
+          if (Test-Path "build/Release/QiviFrequencyTests.exe") {
+            & ".\build\Release\QiviFrequencyTests.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "QiviFrequencyTests.exe not found, skipping."
+          }
+
+      - name: Upload Windows VST3 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-vst3
+          path: build/QiviFrequency_artefacts/Release/VST3/QIVI Frequency.vst3
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Universal Binary (VST3 + AU)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure CMake (Universal Binary)
+        run: >
+          cmake -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0"
+
+      - name: Build Release
+        run: cmake --build build --config Release --parallel
+
+      - name: Run Automated Test Suite
+        run: |
+          if [ -x "./build/QiviFrequencyTests" ]; then
+            ./build/QiviFrequencyTests
+          elif [ -x "./build/Release/QiviFrequencyTests" ]; then
+            ./build/Release/QiviFrequencyTests
+          else
+            echo "QiviFrequencyTests binary not found, skipping."
+          fi
+
+      - name: Archive macOS Bundles (Preserve POSIX Permissions)
+        run: |
+          mkdir -p macos_stage
+          cp -R "build/QiviFrequency_artefacts/Release/VST3/QIVI Frequency.vst3" macos_stage/
+          cp -R "build/QiviFrequency_artefacts/Release/AU/QIVI Frequency.component" macos_stage/
+          tar -cf macos-plugins.tar -C macos_stage "QIVI Frequency.vst3" "QIVI Frequency.component"
+
+      - name: Upload macOS Plugins Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-plugins
+          path: macos-plugins.tar
+          if-no-files-found: error
+
+  release:
+    name: Package & Publish Release
+    runs-on: macos-latest
+    needs: [build-windows, build-macos]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows VST3 Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-vst3
+          path: "artifacts/windows/QIVI Frequency.vst3"
+
+      - name: Download macOS Plugins Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-plugins
+          path: artifacts/macos
+
+      - name: Assemble Universal Release Zip
+        id: pack
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ -n "$REF_NAME" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="v1.0.0"
+          fi
+
+          ZIP_NAME="QIVI_Frequency_${TAG}.zip"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+
+          rm -rf QIVI_Frequency "$ZIP_NAME"
+          mkdir -p QIVI_Frequency/Windows QIVI_Frequency/macOS
+
+          # Install_Windows.bat -> enforce CRLF
+          tr -d '\r' < installer/Install_Windows.bat | awk '{printf "%s\r\n", $0}' > QIVI_Frequency/Install_Windows.bat
+
+          # Install_macOS.command -> enforce LF + executable bit
+          tr -d '\r' < installer/Install_macOS.command > QIVI_Frequency/Install_macOS.command
+          chmod +x QIVI_Frequency/Install_macOS.command
+
+          # Copy Windows VST3 bundle
+          cp -R "artifacts/windows/QIVI Frequency.vst3" "QIVI_Frequency/Windows/QIVI Frequency.vst3"
+
+          # Extract macOS VST3 & AU bundles preserving permissions and fix Mach-O +x bits
+          tar -xf artifacts/macos/macos-plugins.tar -C QIVI_Frequency/macOS
+          chmod +x "QIVI_Frequency/macOS/QIVI Frequency.vst3/Contents/MacOS/"*
+          chmod +x "QIVI_Frequency/macOS/QIVI Frequency.component/Contents/MacOS/"*
+
+          ditto -c -k --sequesterRsrc --keepParent QIVI_Frequency "$ZIP_NAME"
+          ls -lh "$ZIP_NAME"
+
+      - name: Upload Combined Release Zip Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QIVI_Frequency_Release_Zip
+          path: ${{ steps.pack.outputs.zip_name }}
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.pack.outputs.zip_name }}
+          generate_release_notes: true
