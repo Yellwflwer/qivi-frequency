@@ -236,14 +236,38 @@ private:
     // Curve Path Caching for ultra-low GUI thread CPU usage
     void rebuildBaseFreqCache();
     void rebuildCurves(juce::Rectangle<float> bounds);
+
+    struct BranchedChannelPaths
+    {
+        juce::Path full;   // Used when !hasStereoBands (continuous 100% curve)
+        juce::Path fade1;  // smoothstep tier ~0.22x
+        juce::Path fade2;  // smoothstep tier ~0.50x
+        juce::Path fade3;  // smoothstep tier ~0.78x
+        juce::Path solid;  // smoothstep tier 1.00x
+
+        void clear()
+        {
+            full.clear();
+            fade1.clear();
+            fade2.clear();
+            fade3.clear();
+            solid.clear();
+        }
+
+        bool isEmpty() const
+        {
+            return full.isEmpty() && fade1.isEmpty() && fade2.isEmpty() && fade3.isEmpty() && solid.isEmpty();
+        }
+    };
+
     juce::Path cachedCompositeCurve;
     juce::Path cachedFillPath;
     juce::Path cachedStereoCurve;
     juce::Path cachedStereoFill;
-    juce::Path cachedMidCurve;
-    juce::Path cachedSideCurve;
-    juce::Path cachedLeftCurve;
-    juce::Path cachedRightCurve;
+    BranchedChannelPaths cachedMidBranches;
+    BranchedChannelPaths cachedSideBranches;
+    BranchedChannelPaths cachedLeftBranches;
+    BranchedChannelPaths cachedRightBranches;
     bool hasStereoBands = false;
     bool hasMidBands = false;
     bool hasSideBands = false;
@@ -276,10 +300,17 @@ private:
     std::vector<std::pair<float, float>> focusPoints;
     int lastCachedFocusBand = -1;
 
-    // Subtle individual curve preview for currently selected / hovered band
-    juce::Path selectedBandCurve;
-    juce::Path selectedBandFill;
-    int lastCachedSelectedBand = -1;
+    // Per-band individual curve and tinted fill cache (built in single rebuildCurves pass)
+    struct BandIndividualVisual
+    {
+        int bandIndex = -1;
+        int placement = StereoPlacement::Stereo;
+        bool isBypassed = false;
+        juce::Path curve;
+        juce::Path fill;
+    };
+    std::vector<BandIndividualVisual> cachedBandIndividualFills;
+    juce::uint32 lastBypassedPreviewMask = 0;
 
     struct AllPassPhasePath { juce::Path dashedPhase; juce::Colour colour; float strokeWidth = 1.2f; };
     std::vector<AllPassPhasePath> cachedAllPassPaths;

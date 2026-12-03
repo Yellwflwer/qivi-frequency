@@ -1070,14 +1070,13 @@ void EQCurveComponent::rebuildCurves(juce::Rectangle<float> bounds)
     cachedFillPath.clear();
     cachedStereoCurve.clear();
     cachedStereoFill.clear();
-    cachedMidCurve.clear();
-    cachedSideCurve.clear();
-    cachedLeftCurve.clear();
-    cachedRightCurve.clear();
+    cachedMidBranches.clear();
+    cachedSideBranches.clear();
+    cachedLeftBranches.clear();
+    cachedRightBranches.clear();
+    cachedBandIndividualFills.clear();
     focusCurve.clear();
     focusFill.clear();
-    selectedBandCurve.clear();
-    selectedBandFill.clear();
     cachedAllPassPaths.clear();
 
     hasStereoBands = false;
@@ -1085,6 +1084,88 @@ void EQCurveComponent::rebuildCurves(juce::Rectangle<float> bounds)
     hasSideBands = false;
     hasLeftBands = false;
     hasRightBands = false;
+
+    auto buildBypassedPreviews = [&]()
+    {
+        juce::uint32 bypassedMask = 0;
+        for (int b = 0; b < maxBands && b < static_cast<int>(bandParams.size()); ++b)
+        {
+            const auto& bp = bandParams[static_cast<size_t>(b)];
+            if (!bp.isUsed || bp.filterType == FilterType::AllPass)
+                continue;
+            if (animatedBands[static_cast<size_t>(b)].enabledWeight > 0.001f)
+                continue;
+
+            bool isHov = (b == hoveredBand);
+            bool isSel = (std::find(selectedBands.begin(), selectedBands.end(), b) != selectedBands.end());
+            if (isHov || isSel)
+                bypassedMask |= (1u << b);
+        }
+
+        lastBypassedPreviewMask = bypassedMask;
+        if (bypassedMask == 0 || currentSampleRate <= 0.0)
+            return;
+
+        float zY = gainToY(0.0f);
+        for (int b = 0; b < maxBands && b < static_cast<int>(bandParams.size()); ++b)
+        {
+            if ((bypassedMask & (1u << b)) == 0)
+                continue;
+
+            BandParameters bp = bandParams[static_cast<size_t>(b)];
+            bp.enabled = true;
+            bp.frequency = animatedBands[static_cast<size_t>(b)].frequency;
+            bp.gainDb = animatedBands[static_cast<size_t>(b)].gainDb;
+            bp.q = animatedBands[static_cast<size_t>(b)].q;
+            bp.filterType = animatedBands[static_cast<size_t>(b)].filterType;
+            bp.slope = animatedBands[static_cast<size_t>(b)].slope;
+
+            focusPoints.clear();
+            focusPoints.reserve(numCurvePoints + 2);
+            for (int i = 0; i <= numCurvePoints; ++i)
+                focusPoints.emplace_back(cachedBaseXCoords[static_cast<size_t>(i)], cachedBaseFreqs[static_cast<size_t>(i)]);
+            float bx = freqToX(bp.frequency);
+            if (bx >= bounds.getX() && bx <= bounds.getRight())
+                focusPoints.emplace_back(bx, bp.frequency);
+            std::sort(focusPoints.begin(), focusPoints.end(),
+                      [](const std::pair<float, float>& a, const std::pair<float, float>& bPt) { return a.first < bPt.first; });
+            focusPoints.erase(std::unique(focusPoints.begin(), focusPoints.end(),
+                      [](const std::pair<float, float>& a, const std::pair<float, float>& bPt) { return std::abs(a.first - bPt.first) < 0.35f; }),
+                      focusPoints.end());
+
+            BandIndividualVisual vis;
+            vis.bandIndex = b;
+            vis.placement = bp.stereoPlacement;
+            vis.isBypassed = true;
+
+            bool bStarted = false;
+            float bPrevX = bounds.getX();
+            for (const auto& pt : focusPoints)
+            {
+                float mag = EQBandDSP::calculateAnalogMagnitude(pt.second, bp);
+                float y = gainToYUnclamped(juce::Decibels::gainToDecibels(mag, -100.0f));
+                if (!bStarted)
+                {
+                    vis.curve.startNewSubPath(pt.first, y);
+                    vis.fill.startNewSubPath(pt.first, zY);
+                    vis.fill.lineTo(pt.first, y);
+                    bStarted = true;
+                }
+                else
+                {
+                    vis.curve.lineTo(pt.first, y);
+                    vis.fill.lineTo(pt.first, y);
+                }
+                bPrevX = pt.first;
+            }
+            if (bStarted)
+            {
+                vis.fill.lineTo(bPrevX, zY);
+                vis.fill.closeSubPath();
+                cachedBandIndividualFills.push_back(std::move(vis));
+            }
+        }
+    };
 
     struct ActiveBandItem
     {
@@ -1166,60 +1247,8 @@ void EQCurveComponent::rebuildCurves(juce::Rectangle<float> bounds)
 
     if (activeBands.empty() || currentSampleRate <= 0.0)
     {
-        // Still allow subtle selected/hovered curve preview for a bypassed band
         lastCachedFocusBand = -1;
-        int previewBand = (hoveredBand >= 0 && hoveredBand < maxBands && bandParams[static_cast<size_t>(hoveredBand)].isUsed) ? hoveredBand
-                        : ((selectedBand >= 0 && selectedBand < maxBands && bandParams[static_cast<size_t>(selectedBand)].isUsed) ? selectedBand : -1);
-        lastCachedSelectedBand = previewBand;
-        if (previewBand >= 0 && currentSampleRate > 0.0)
-        {
-            BandParameters selBp = bandParams[static_cast<size_t>(previewBand)];
-            selBp.enabled = true;
-            selBp.frequency = animatedBands[static_cast<size_t>(previewBand)].frequency;
-            selBp.gainDb = animatedBands[static_cast<size_t>(previewBand)].gainDb;
-            selBp.q = animatedBands[static_cast<size_t>(previewBand)].q;
-            selBp.filterType = animatedBands[static_cast<size_t>(previewBand)].filterType;
-            selBp.slope = animatedBands[static_cast<size_t>(previewBand)].slope;
-
-            float zY = gainToY(0.0f);
-            bool selStarted = false;
-            float selPrevX = bounds.getX();
-            focusPoints.clear();
-            focusPoints.reserve(numCurvePoints + 2);
-            for (int i = 0; i <= numCurvePoints; ++i)
-                focusPoints.emplace_back(cachedBaseXCoords[static_cast<size_t>(i)], cachedBaseFreqs[static_cast<size_t>(i)]);
-            float selBx = freqToX(selBp.frequency);
-            if (selBx >= bounds.getX() && selBx <= bounds.getRight())
-                focusPoints.emplace_back(selBx, selBp.frequency);
-            std::sort(focusPoints.begin(), focusPoints.end(),
-                      [](const std::pair<float, float>& a, const std::pair<float, float>& b) { return a.first < b.first; });
-            focusPoints.erase(std::unique(focusPoints.begin(), focusPoints.end(),
-                      [](const std::pair<float, float>& a, const std::pair<float, float>& b) { return std::abs(a.first - b.first) < 0.35f; }),
-                      focusPoints.end());
-            for (const auto& pt : focusPoints)
-            {
-                float mag = EQBandDSP::calculateAnalogMagnitude(pt.second, selBp);
-                float y = gainToYUnclamped(juce::Decibels::gainToDecibels(mag, -100.0f));
-                if (!selStarted)
-                {
-                    selectedBandCurve.startNewSubPath(pt.first, y);
-                    selectedBandFill.startNewSubPath(pt.first, zY);
-                    selectedBandFill.lineTo(pt.first, y);
-                    selStarted = true;
-                }
-                else
-                {
-                    selectedBandCurve.lineTo(pt.first, y);
-                    selectedBandFill.lineTo(pt.first, y);
-                }
-                selPrevX = pt.first;
-            }
-            if (selStarted)
-            {
-                selectedBandFill.lineTo(selPrevX, zY);
-                selectedBandFill.closeSubPath();
-            }
-        }
+        buildBypassedPreviews();
         return;
     }
 
@@ -1271,6 +1300,107 @@ void EQCurveComponent::rebuildCurves(juce::Rectangle<float> bounds)
                   return std::abs(a.first - b.first) < 0.35f;
               }), cachedRebuildPoints.end());
 
+    // Pre-register individual curve & fill caches for all active bands (built in same single pass!)
+    cachedBandIndividualFills.reserve(activeBands.size() + 4);
+    std::vector<int> activeToVisualIdx(activeBands.size(), -1);
+    for (size_t k = 0; k < activeBands.size(); ++k)
+    {
+        if (activeBands[k].filterType != FilterType::AllPass)
+        {
+            BandIndividualVisual vis;
+            vis.bandIndex = activeBands[k].index;
+            vis.placement = activeBands[k].stereoPlacement;
+            vis.isBypassed = false;
+            cachedBandIndividualFills.push_back(std::move(vis));
+            activeToVisualIdx[k] = static_cast<int>(cachedBandIndividualFills.size() - 1);
+        }
+    }
+
+    struct BranchBuilder
+    {
+        BranchedChannelPaths* target = nullptr;
+        bool hasPrev = false;
+        float prevX = 0.0f;
+        float prevY = 0.0f;
+        float prevStereoY = 0.0f;
+        float prevDiffDb = 0.0f;
+        int lastTier = -1;
+
+        void pushPoint(float x, float y, float stereoY, float diffDb, bool useBranching)
+        {
+            if (target == nullptr)
+                return;
+
+            if (!useBranching)
+            {
+                if (!hasPrev)
+                {
+                    target->full.startNewSubPath(x, y);
+                    hasPrev = true;
+                }
+                else
+                {
+                    target->full.lineTo(x, y);
+                }
+                return;
+            }
+
+            if (!hasPrev)
+            {
+                prevX = x;
+                prevY = y;
+                prevStereoY = stereoY;
+                prevDiffDb = diffDb;
+                hasPrev = true;
+                return;
+            }
+
+            constexpr float minDiff = 0.04f;
+            constexpr float fullDiff = 0.60f;
+            float maxDiff = std::max(prevDiffDb, diffDb);
+            if (maxDiff <= minDiff)
+            {
+                lastTier = -1;
+            }
+            else
+            {
+                // Anchor entry/exit endpoints directly onto the Stereo spine for seamless branching
+                float startY = (prevDiffDb <= minDiff) ? prevStereoY : prevY;
+                float endY   = (diffDb <= minDiff)     ? stereoY     : y;
+
+                float avgDiff = 0.5f * (prevDiffDb + diffDb);
+                float t = juce::jlimit(0.0f, 1.0f, (avgDiff - minDiff) / (fullDiff - minDiff));
+                float s = t * t * (3.0f - 2.0f * t);
+
+                int tier = (s < 0.25f) ? 1 : (s < 0.55f ? 2 : (s < 0.85f ? 3 : 4));
+                juce::Path* dst = (tier == 1) ? &target->fade1
+                                : ((tier == 2) ? &target->fade2
+                                : ((tier == 3) ? &target->fade3 : &target->solid));
+
+                if (lastTier == tier)
+                {
+                    dst->lineTo(x, endY);
+                }
+                else
+                {
+                    dst->startNewSubPath(prevX, startY);
+                    dst->lineTo(x, endY);
+                }
+                lastTier = tier;
+            }
+
+            prevX = x;
+            prevY = y;
+            prevStereoY = stereoY;
+            prevDiffDb = diffDb;
+        }
+    };
+
+    BranchBuilder midBuilder   { &cachedMidBranches };
+    BranchBuilder sideBuilder  { &cachedSideBranches };
+    BranchBuilder leftBuilder  { &cachedLeftBranches };
+    BranchBuilder rightBuilder { &cachedRightBranches };
+
     bool started = false;
     float prevX = bounds.getX();
 
@@ -1286,8 +1416,9 @@ void EQCurveComponent::rebuildCurves(juce::Rectangle<float> bounds)
         float totalMagLeft = 1.0f;
         float totalMagRight = 1.0f;
 
-        for (const auto& item : activeBands)
+        for (size_t k = 0; k < activeBands.size(); ++k)
         {
+            const auto& item = activeBands[k];
             float mag = calcMag(freq, item);
             if (item.enabledWeight < 0.999f)
             {
@@ -1309,44 +1440,36 @@ void EQCurveComponent::rebuildCurves(juce::Rectangle<float> bounds)
 
             if (hasRightBands && (item.stereoPlacement == StereoPlacement::Stereo || item.stereoPlacement == StereoPlacement::Right))
                 totalMagRight *= mag;
+
+            int visIdx = activeToVisualIdx[k];
+            if (visIdx >= 0)
+            {
+                float bandDb = juce::Decibels::gainToDecibels(mag, -100.0f);
+                float bandY = gainToYUnclamped(bandDb);
+                auto& vis = cachedBandIndividualFills[static_cast<size_t>(visIdx)];
+                if (!started)
+                {
+                    vis.curve.startNewSubPath(x, bandY);
+                    vis.fill.startNewSubPath(x, zeroY);
+                    vis.fill.lineTo(x, bandY);
+                }
+                else
+                {
+                    vis.curve.lineTo(x, bandY);
+                    vis.fill.lineTo(x, bandY);
+                }
+            }
         }
 
         float totalDb = juce::Decibels::gainToDecibels(totalMag, -100.0f);
         float y = gainToYUnclamped(totalDb);
 
+        float stereoDb = 0.0f;
         float stereoY = zeroY;
         if (hasStereoBands)
         {
-            float stereoDb = juce::Decibels::gainToDecibels(totalMagStereo, -100.0f);
+            stereoDb = juce::Decibels::gainToDecibels(totalMagStereo, -100.0f);
             stereoY = gainToYUnclamped(stereoDb);
-        }
-
-        float midY = zeroY;
-        if (hasMidBands)
-        {
-            float midDb = juce::Decibels::gainToDecibels(totalMagMid, -100.0f);
-            midY = gainToYUnclamped(midDb);
-        }
-
-        float sideY = zeroY;
-        if (hasSideBands)
-        {
-            float sideDb = juce::Decibels::gainToDecibels(totalMagSide, -100.0f);
-            sideY = gainToYUnclamped(sideDb);
-        }
-
-        float leftY = zeroY;
-        if (hasLeftBands)
-        {
-            float leftDb = juce::Decibels::gainToDecibels(totalMagLeft, -100.0f);
-            leftY = gainToYUnclamped(leftDb);
-        }
-
-        float rightY = zeroY;
-        if (hasRightBands)
-        {
-            float rightDb = juce::Decibels::gainToDecibels(totalMagRight, -100.0f);
-            rightY = gainToYUnclamped(rightDb);
         }
 
         if (!started)
@@ -1362,18 +1485,6 @@ void EQCurveComponent::rebuildCurves(juce::Rectangle<float> bounds)
                 cachedStereoFill.lineTo(x, stereoY);
             }
 
-            if (hasMidBands)
-                cachedMidCurve.startNewSubPath(x, midY);
-
-            if (hasSideBands)
-                cachedSideCurve.startNewSubPath(x, sideY);
-
-            if (hasLeftBands)
-                cachedLeftCurve.startNewSubPath(x, leftY);
-
-            if (hasRightBands)
-                cachedRightCurve.startNewSubPath(x, rightY);
-
             started = true;
         }
         else
@@ -1386,19 +1497,36 @@ void EQCurveComponent::rebuildCurves(juce::Rectangle<float> bounds)
                 cachedStereoCurve.lineTo(x, stereoY);
                 cachedStereoFill.lineTo(x, stereoY);
             }
-
-            if (hasMidBands)
-                cachedMidCurve.lineTo(x, midY);
-
-            if (hasSideBands)
-                cachedSideCurve.lineTo(x, sideY);
-
-            if (hasLeftBands)
-                cachedLeftCurve.lineTo(x, leftY);
-
-            if (hasRightBands)
-                cachedRightCurve.lineTo(x, rightY);
         }
+
+        if (hasMidBands)
+        {
+            float midDb = juce::Decibels::gainToDecibels(totalMagMid, -100.0f);
+            float midY = gainToYUnclamped(midDb);
+            midBuilder.pushPoint(x, midY, stereoY, std::abs(midDb - stereoDb), hasStereoBands);
+        }
+
+        if (hasSideBands)
+        {
+            float sideDb = juce::Decibels::gainToDecibels(totalMagSide, -100.0f);
+            float sideY = gainToYUnclamped(sideDb);
+            sideBuilder.pushPoint(x, sideY, stereoY, std::abs(sideDb - stereoDb), hasStereoBands);
+        }
+
+        if (hasLeftBands)
+        {
+            float leftDb = juce::Decibels::gainToDecibels(totalMagLeft, -100.0f);
+            float leftY = gainToYUnclamped(leftDb);
+            leftBuilder.pushPoint(x, leftY, stereoY, std::abs(leftDb - stereoDb), hasStereoBands);
+        }
+
+        if (hasRightBands)
+        {
+            float rightDb = juce::Decibels::gainToDecibels(totalMagRight, -100.0f);
+            float rightY = gainToYUnclamped(rightDb);
+            rightBuilder.pushPoint(x, rightY, stereoY, std::abs(rightDb - stereoDb), hasStereoBands);
+        }
+
         prevX = x;
     }
 
@@ -1412,7 +1540,16 @@ void EQCurveComponent::rebuildCurves(juce::Rectangle<float> bounds)
             cachedStereoFill.lineTo(prevX, zeroY);
             cachedStereoFill.closeSubPath();
         }
+
+        for (auto& vis : cachedBandIndividualFills)
+        {
+            vis.fill.lineTo(prevX, zeroY);
+            vis.fill.closeSubPath();
+        }
     }
+
+    // Also cache selected/hovered bypassed band individual previews (if any)
+    buildBypassedPreviews();
 
     // Pre-build focus curve and focus fill for the actively interacted band
     int soloBand = processor.getSoloBand();
@@ -1480,78 +1617,6 @@ void EQCurveComponent::rebuildCurves(juce::Rectangle<float> bounds)
         }
     }
 
-    // Pre-build subtle individual curve for currently selected / hovered band when not in focus drag mode
-    // Ensures users always see the band's real shape through its node (even under a steep LowCut/HighCut)
-    int previewSelectedBand = -1;
-    if (activeInteractingBand < 0)
-    {
-        if (hoveredBand >= 0 && hoveredBand < maxBands && bandParams[static_cast<size_t>(hoveredBand)].isUsed)
-            previewSelectedBand = hoveredBand;
-        else if (selectedBand >= 0 && selectedBand < maxBands && bandParams[static_cast<size_t>(selectedBand)].isUsed)
-            previewSelectedBand = selectedBand;
-    }
-    lastCachedSelectedBand = previewSelectedBand;
-
-    if (previewSelectedBand >= 0)
-    {
-        BandParameters selBp = bandParams[static_cast<size_t>(previewSelectedBand)];
-        selBp.enabled = true; // Show true individual shape even when temporarily bypassed
-        selBp.frequency = animatedBands[static_cast<size_t>(previewSelectedBand)].frequency;
-        selBp.gainDb = animatedBands[static_cast<size_t>(previewSelectedBand)].gainDb;
-        selBp.q = animatedBands[static_cast<size_t>(previewSelectedBand)].q;
-        selBp.filterType = animatedBands[static_cast<size_t>(previewSelectedBand)].filterType;
-        selBp.slope = animatedBands[static_cast<size_t>(previewSelectedBand)].slope;
-
-        bool selStarted = false;
-        float selPrevX = bounds.getX();
-
-        focusPoints.clear();
-        focusPoints.reserve(numCurvePoints + 2);
-        for (int i = 0; i <= numCurvePoints; ++i)
-        {
-            focusPoints.emplace_back(cachedBaseXCoords[static_cast<size_t>(i)],
-                                     cachedBaseFreqs[static_cast<size_t>(i)]);
-        }
-        float selBx = freqToX(selBp.frequency);
-        if (selBx >= bounds.getX() && selBx <= bounds.getRight())
-            focusPoints.emplace_back(selBx, selBp.frequency);
-        std::sort(focusPoints.begin(), focusPoints.end(),
-                  [](const std::pair<float, float>& a, const std::pair<float, float>& b) { return a.first < b.first; });
-        focusPoints.erase(std::unique(focusPoints.begin(), focusPoints.end(),
-                  [](const std::pair<float, float>& a, const std::pair<float, float>& b) {
-                      return std::abs(a.first - b.first) < 0.35f;
-                  }), focusPoints.end());
-
-        for (const auto& pt : focusPoints)
-        {
-            float x = pt.first;
-            float freq = pt.second;
-            float mag = EQBandDSP::calculateAnalogMagnitude(freq, selBp);
-            float db = juce::Decibels::gainToDecibels(mag, -100.0f);
-            float y = gainToYUnclamped(db);
-
-            if (!selStarted)
-            {
-                selectedBandCurve.startNewSubPath(x, y);
-                selectedBandFill.startNewSubPath(x, zeroY);
-                selectedBandFill.lineTo(x, y);
-                selStarted = true;
-            }
-            else
-            {
-                selectedBandCurve.lineTo(x, y);
-                selectedBandFill.lineTo(x, y);
-            }
-            selPrevX = x;
-        }
-
-        if (selStarted)
-        {
-            selectedBandFill.lineTo(selPrevX, zeroY);
-            selectedBandFill.closeSubPath();
-        }
-    }
-
     // Pre-build AllPass phase dashed paths (using cached base X/Freq lookup tables and exact slope stage count)
     for (size_t b = 0; b < bandParams.size(); ++b)
     {
@@ -1611,20 +1676,26 @@ void EQCurveComponent::drawCurves(juce::Graphics& g, juce::Rectangle<float> boun
     int activeInteractingBand = (draggingBand >= 0) ? draggingBand : (wheelHighlightTimer > 0 ? wheelHighlightBand : (soloBand >= 0 ? soloBand : -1));
     bool focusBandChanged = (activeInteractingBand != lastCachedFocusBand);
 
-    int previewSelectedBand = -1;
-    if (activeInteractingBand < 0)
+    juce::uint32 bypassedPreviewMask = 0;
+    for (int b = 0; b < maxBands && b < static_cast<int>(bandParams.size()); ++b)
     {
-        if (hoveredBand >= 0 && hoveredBand < maxBands && bandParams[static_cast<size_t>(hoveredBand)].isUsed)
-            previewSelectedBand = hoveredBand;
-        else if (selectedBand >= 0 && selectedBand < maxBands && bandParams[static_cast<size_t>(selectedBand)].isUsed)
-            previewSelectedBand = selectedBand;
+        const auto& bp = bandParams[static_cast<size_t>(b)];
+        if (!bp.isUsed || bp.filterType == FilterType::AllPass)
+            continue;
+        if (animatedBands[static_cast<size_t>(b)].enabledWeight > 0.001f)
+            continue;
+
+        bool isHov = (b == hoveredBand);
+        bool isSel = (std::find(selectedBands.begin(), selectedBands.end(), b) != selectedBands.end());
+        if (isHov || isSel)
+            bypassedPreviewMask |= (1u << b);
     }
-    bool selectedBandChanged = (previewSelectedBand != lastCachedSelectedBand);
+    bool bypassedMaskChanged = (bypassedPreviewMask != lastBypassedPreviewMask);
 
     bool boundsChanged = (bounds != lastCachedBounds);
     bool rangeChanged = (currentDbRange != lastCachedDbRange || minFreq != lastCachedMinFreq || maxFreq != lastCachedMaxFreq);
 
-    if (curvesNeedRebuild || boundsChanged || rangeChanged || focusBandChanged || selectedBandChanged)
+    if (curvesNeedRebuild || boundsChanged || rangeChanged || focusBandChanged || bypassedMaskChanged)
     {
         if (boundsChanged || minFreq != lastCachedMinFreq || maxFreq != lastCachedMaxFreq)
             rebuildBaseFreqCache();
@@ -1636,19 +1707,40 @@ void EQCurveComponent::drawCurves(juce::Graphics& g, juce::Rectangle<float> boun
         curvesNeedRebuild = false;
     }
 
-    if (cachedCompositeCurve.isEmpty() && cachedStereoCurve.isEmpty() && cachedMidCurve.isEmpty() &&
-        cachedSideCurve.isEmpty() && cachedLeftCurve.isEmpty() && cachedRightCurve.isEmpty() &&
-        focusCurve.isEmpty() && selectedBandCurve.isEmpty() && cachedAllPassPaths.empty())
+    if (cachedCompositeCurve.isEmpty() && cachedStereoCurve.isEmpty() &&
+        cachedMidBranches.isEmpty() && cachedSideBranches.isEmpty() &&
+        cachedLeftBranches.isEmpty() && cachedRightBranches.isEmpty() &&
+        focusCurve.isEmpty() && cachedBandIndividualFills.empty() &&
+        cachedAllPassPaths.empty())
         return;
 
     float zeroY = gainToY(0.0f);
 
-    bool isFocusMode = (activeInteractingBand >= 0 && activeInteractingBand < maxBands && 
+    bool isFocusMode = (activeInteractingBand >= 0 && activeInteractingBand < maxBands &&
                         activeInteractingBand < static_cast<int>(bandParams.size()) &&
                         bandParams[static_cast<size_t>(activeInteractingBand)].isUsed);
 
+    int focusBand = activeInteractingBand;
+    if (focusBand < 0)
+    {
+        if (hoveredBand >= 0 && hoveredBand < maxBands &&
+            hoveredBand < static_cast<int>(bandParams.size()) &&
+            bandParams[static_cast<size_t>(hoveredBand)].isUsed)
+            focusBand = hoveredBand;
+        else if (selectedBand >= 0 && selectedBand < maxBands &&
+                 selectedBand < static_cast<int>(bandParams.size()) &&
+                 bandParams[static_cast<size_t>(selectedBand)].isUsed)
+            focusBand = selectedBand;
+    }
+
+    int focusPlacement = (focusBand >= 0 && focusBand < maxBands &&
+                          focusBand < static_cast<int>(bandParams.size()) &&
+                          bandParams[static_cast<size_t>(focusBand)].isUsed)
+                       ? bandParams[static_cast<size_t>(focusBand)].stereoPlacement
+                       : -1;
+
     // When bypassed or in focus/solo mode, softly dim background composite curve to concentrate visual focus
-    float compositeAlpha = (soloBand >= 0) ? 0.20f : (isGlobalBypassed ? 0.28f : (isFocusMode ? 0.36f : 1.0f));
+    float compositeAlpha = (soloBand >= 0) ? 0.20f : (isGlobalBypassed ? 0.28f : (isFocusMode ? 0.42f : 1.0f));
 
     bool hasNonStereo = (hasMidBands || hasSideBands || hasLeftBands || hasRightBands);
 
@@ -1656,121 +1748,191 @@ void EQCurveComponent::drawCurves(juce::Graphics& g, juce::Rectangle<float> boun
     g.saveState();
     g.reduceClipRegion(bounds.toNearestInt());
 
+    // ── Layer 1: Subtle per-band tinted fill for all active bands (eliminates floating node feel) ──
+    for (const auto& entry : cachedBandIndividualFills)
+    {
+        if (entry.isBypassed || entry.fill.isEmpty())
+            continue;
+
+        float channelDim = 1.0f;
+        if (hasNonStereo && focusPlacement >= 0 && entry.placement != focusPlacement)
+            channelDim = (entry.placement == StereoPlacement::Stereo) ? 0.45f : 0.30f;
+
+        float globalFactor = (soloBand >= 0) ? 0.25f : (isGlobalBypassed ? 0.35f : 1.0f);
+        g.setColour(getBandColour(entry.bandIndex).withAlpha(0.06f * channelDim * globalFactor));
+        g.fillPath(entry.fill);
+    }
+
+    // ── Layer 2A: Highlighted vertical gradient fill for selected / hovered bands ──
+    for (const auto& entry : cachedBandIndividualFills)
+    {
+        if (isFocusMode && entry.bandIndex == activeInteractingBand)
+            continue;
+
+        bool isSel = (std::find(selectedBands.begin(), selectedBands.end(), entry.bandIndex) != selectedBands.end());
+        bool isHov = (entry.bandIndex == hoveredBand);
+        if (!(isSel || isHov) || entry.fill.isEmpty())
+            continue;
+
+        auto selCol = getBandColour(entry.bandIndex);
+        float selAlphaScale = (isGlobalBypassed || entry.isBypassed) ? 0.45f : 1.0f;
+
+        juce::ColourGradient selFillGradUp(selCol.withAlpha(0.22f * selAlphaScale), 0.0f, bounds.getY() + 10.0f,
+                                           selCol.withAlpha(0.01f), 0.0f, zeroY, false);
+        g.setGradientFill(selFillGradUp);
+        g.fillPath(entry.fill);
+
+        juce::ColourGradient selFillGradDown(selCol.withAlpha(0.20f * selAlphaScale), 0.0f, zeroY,
+                                             selCol.withAlpha(0.01f), 0.0f, bounds.getBottom(), false);
+        g.setGradientFill(selFillGradDown);
+        g.fillPath(entry.fill);
+    }
+
+    // ── Layer 3: Channel Result Curves with Smooth Alpha Branching & Focus Hierarchy ──
     if (!hasNonStereo)
     {
-        // ── All bands are Stereo: Draw signature Cyan composite curve & fill ──
-        juce::ColourGradient fillGradUp(juce::Colour(0xff38bdf8).withAlpha(0.20f * compositeAlpha), 0.0f, bounds.getY() + 10.0f,
-                                        juce::Colour(0xff0284c7).withAlpha(0.01f), 0.0f, zeroY, false);
-        g.setGradientFill(fillGradUp);
-        g.fillPath(cachedFillPath);
+        // All bands are Stereo: Draw signature Cyan composite curve & fill
+        if (!cachedFillPath.isEmpty())
+        {
+            juce::ColourGradient fillGradUp(juce::Colour(0xff38bdf8).withAlpha(0.20f * compositeAlpha), 0.0f, bounds.getY() + 10.0f,
+                                            juce::Colour(0xff0284c7).withAlpha(0.01f), 0.0f, zeroY, false);
+            g.setGradientFill(fillGradUp);
+            g.fillPath(cachedFillPath);
 
-        juce::ColourGradient fillGradDown(juce::Colour(0xff0369a1).withAlpha(0.15f * compositeAlpha), 0.0f, zeroY,
-                                          juce::Colour(0xff082f49).withAlpha(0.01f), 0.0f, bounds.getBottom(), false);
-        g.setGradientFill(fillGradDown);
-        g.fillPath(cachedFillPath);
+            juce::ColourGradient fillGradDown(juce::Colour(0xff0369a1).withAlpha(0.15f * compositeAlpha), 0.0f, zeroY,
+                                              juce::Colour(0xff082f49).withAlpha(0.01f), 0.0f, bounds.getBottom(), false);
+            g.setGradientFill(fillGradDown);
+            g.fillPath(cachedFillPath);
+        }
 
-        // Soft Cyan outer glow
-        g.setColour(juce::Colour(0xff0284c7).withAlpha(0.35f * compositeAlpha));
-        g.strokePath(cachedCompositeCurve, juce::PathStrokeType(4.5f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+        if (!cachedCompositeCurve.isEmpty())
+        {
+            // Soft Cyan outer glow
+            g.setColour(juce::Colour(0xff0284c7).withAlpha(0.35f * compositeAlpha));
+            g.strokePath(cachedCompositeCurve, juce::PathStrokeType(4.5f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
 
-        // Mid Cyan glow
-        g.setColour(juce::Colour(0xff38bdf8).withAlpha(0.35f * compositeAlpha));
-        g.strokePath(cachedCompositeCurve, juce::PathStrokeType(2.6f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+            // Mid Cyan glow
+            g.setColour(juce::Colour(0xff38bdf8).withAlpha(0.35f * compositeAlpha));
+            g.strokePath(cachedCompositeCurve, juce::PathStrokeType(2.6f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
 
-        // Bright Cyan-White curve line
-        g.setColour(juce::Colour(0xfff0f9ff).withAlpha(compositeAlpha));
-        g.strokePath(cachedCompositeCurve, juce::PathStrokeType(1.6f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+            // Bright Cyan-White curve line
+            g.setColour(juce::Colour(0xfff0f9ff).withAlpha(compositeAlpha));
+            g.strokePath(cachedCompositeCurve, juce::PathStrokeType(1.8f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+        }
     }
     else
     {
-        // ── Mixed / Non-Stereo routing: DO NOT draw ghost composite curve ──
-        // Draw Stereo fill at the bottom layer if Stereo bands exist
+        // Mixed / Non-Stereo routing: Stereo acts as spine, sub-channels branch smoothly
         if (hasStereoBands && !cachedStereoCurve.isEmpty() && !cachedStereoFill.isEmpty())
         {
-            juce::ColourGradient stereoFillUp(juce::Colour(0xff38bdf8).withAlpha(0.12f * compositeAlpha), 0.0f, bounds.getY() + 10.0f,
+            float stereoFillDim = (focusPlacement >= 0 && focusPlacement != StereoPlacement::Stereo) ? 0.45f : 1.0f;
+            float stereoFillAlpha = compositeAlpha * stereoFillDim;
+
+            juce::ColourGradient stereoFillUp(juce::Colour(0xff38bdf8).withAlpha(0.12f * stereoFillAlpha), 0.0f, bounds.getY() + 10.0f,
                                               juce::Colour(0xff0284c7).withAlpha(0.01f), 0.0f, zeroY, false);
             g.setGradientFill(stereoFillUp);
             g.fillPath(cachedStereoFill);
 
-            juce::ColourGradient stereoFillDown(juce::Colour(0xff0369a1).withAlpha(0.08f * compositeAlpha), 0.0f, zeroY,
+            juce::ColourGradient stereoFillDown(juce::Colour(0xff0369a1).withAlpha(0.08f * stereoFillAlpha), 0.0f, zeroY,
                                                 juce::Colour(0xff082f49).withAlpha(0.01f), 0.0f, bounds.getBottom(), false);
             g.setGradientFill(stereoFillDown);
             g.fillPath(cachedStereoFill);
         }
 
-        // Determine Z-order priority: the currently hovered or selected band's channel curve is always drawn on top
-        int priorityPlacement = -1;
-        int priorityBand = -1;
-        if (hoveredBand >= 0 && hoveredBand < maxBands &&
-            hoveredBand < static_cast<int>(bandParams.size()) &&
-            bandParams[static_cast<size_t>(hoveredBand)].isUsed)
+        auto strokeBranchedChannel = [&](const BranchedChannelPaths& paths, juce::Colour col,
+                                         float baseAlpha, float strokeW, bool withGlow)
         {
-            priorityBand = hoveredBand;
-        }
-        else if (selectedBand >= 0 && selectedBand < maxBands &&
-                 selectedBand < static_cast<int>(bandParams.size()) &&
-                 bandParams[static_cast<size_t>(selectedBand)].isUsed)
-        {
-            priorityBand = selectedBand;
-        }
-        if (priorityBand >= 0)
-            priorityPlacement = bandParams[static_cast<size_t>(priorityBand)].stereoPlacement;
+            const juce::PathStrokeType mainStroke(strokeW, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded);
+            const juce::PathStrokeType glowStroke(3.4f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded);
+
+            auto strokeTier = [&](const juce::Path& p, float tierMul)
+            {
+                if (p.isEmpty())
+                    return;
+
+                float a = baseAlpha * tierMul;
+                if (withGlow)
+                {
+                    g.setColour(col.withAlpha(0.24f * a));
+                    g.strokePath(p, glowStroke);
+                }
+                g.setColour(col.withAlpha(a));
+                g.strokePath(p, mainStroke);
+            };
+
+            if (!hasStereoBands)
+            {
+                strokeTier(paths.full, 1.0f);
+            }
+            else
+            {
+                strokeTier(paths.fade1, 0.22f);
+                strokeTier(paths.fade2, 0.50f);
+                strokeTier(paths.fade3, 0.78f);
+                strokeTier(paths.solid, 1.00f);
+            }
+        };
 
         auto drawChannelStroke = [&](int placement)
         {
+            bool isChannelFocused = (focusPlacement == placement);
+            bool isOtherFocused = (focusPlacement >= 0 && focusPlacement != placement);
+
             switch (placement)
             {
                 case StereoPlacement::Stereo:
                     if (hasStereoBands && !cachedStereoCurve.isEmpty())
                     {
-                        g.setColour(juce::Colour(0x5038bdf8).withAlpha(compositeAlpha * 0.7f));
-                        g.strokePath(cachedStereoCurve, juce::PathStrokeType(3.0f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+                        float alpha = (isOtherFocused ? 0.45f : 1.0f) * compositeAlpha;
+                        float strokeW = isOtherFocused ? 1.6f : 1.8f;
 
-                        g.setColour(juce::Colour(0xff38bdf8).withAlpha(compositeAlpha));
-                        g.strokePath(cachedStereoCurve, juce::PathStrokeType(1.6f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+                        g.setColour(juce::Colour(0xff38bdf8).withAlpha((isOtherFocused ? 0.10f : 0.24f) * compositeAlpha));
+                        g.strokePath(cachedStereoCurve, juce::PathStrokeType(3.4f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
 
-                        g.setColour(juce::Colour(0xfff0f9ff).withAlpha(compositeAlpha * 0.75f));
-                        g.strokePath(cachedStereoCurve, juce::PathStrokeType(0.8f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+                        g.setColour(juce::Colour(0xff38bdf8).withAlpha(alpha));
+                        g.strokePath(cachedStereoCurve, juce::PathStrokeType(strokeW, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+
+                        if (!isOtherFocused)
+                        {
+                            g.setColour(juce::Colour(0xfff0f9ff).withAlpha(alpha * 0.65f));
+                            g.strokePath(cachedStereoCurve, juce::PathStrokeType(0.8f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+                        }
                     }
                     break;
 
                 case StereoPlacement::Mid:
-                    if (hasMidBands && !cachedMidCurve.isEmpty())
+                    if (hasMidBands && !cachedMidBranches.isEmpty())
                     {
-                        g.setColour(juce::Colour(0x50f87171).withAlpha(compositeAlpha * 0.7f));
-                        g.strokePath(cachedMidCurve, juce::PathStrokeType(3.0f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
-                        g.setColour(juce::Colour(0xfff87171).withAlpha(compositeAlpha));
-                        g.strokePath(cachedMidCurve, juce::PathStrokeType(1.5f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+                        float alpha = (isChannelFocused ? 1.0f : (isOtherFocused ? 0.22f : 0.88f)) * compositeAlpha;
+                        float strokeW = isChannelFocused ? 1.8f : 1.3f;
+                        strokeBranchedChannel(cachedMidBranches, juce::Colour(0xfff87171), alpha, strokeW, isChannelFocused);
                     }
                     break;
 
                 case StereoPlacement::Side:
-                    if (hasSideBands && !cachedSideCurve.isEmpty())
+                    if (hasSideBands && !cachedSideBranches.isEmpty())
                     {
-                        g.setColour(juce::Colour(0x50fbbf24).withAlpha(compositeAlpha * 0.7f));
-                        g.strokePath(cachedSideCurve, juce::PathStrokeType(3.0f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
-                        g.setColour(juce::Colour(0xfffbbf24).withAlpha(compositeAlpha));
-                        g.strokePath(cachedSideCurve, juce::PathStrokeType(1.5f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+                        float alpha = (isChannelFocused ? 1.0f : (isOtherFocused ? 0.22f : 0.88f)) * compositeAlpha;
+                        float strokeW = isChannelFocused ? 1.8f : 1.3f;
+                        strokeBranchedChannel(cachedSideBranches, juce::Colour(0xfffbbf24), alpha, strokeW, isChannelFocused);
                     }
                     break;
 
                 case StereoPlacement::Left:
-                    if (hasLeftBands && !cachedLeftCurve.isEmpty())
+                    if (hasLeftBands && !cachedLeftBranches.isEmpty())
                     {
-                        g.setColour(juce::Colour(0x50ffffff).withAlpha(compositeAlpha * 0.7f));
-                        g.strokePath(cachedLeftCurve, juce::PathStrokeType(3.0f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
-                        g.setColour(juce::Colour(0xfff8fafc).withAlpha(compositeAlpha));
-                        g.strokePath(cachedLeftCurve, juce::PathStrokeType(1.5f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+                        float alpha = (isChannelFocused ? 1.0f : (isOtherFocused ? 0.22f : 0.88f)) * compositeAlpha;
+                        float strokeW = isChannelFocused ? 1.8f : 1.3f;
+                        strokeBranchedChannel(cachedLeftBranches, juce::Colour(0xfff8fafc), alpha, strokeW, isChannelFocused);
                     }
                     break;
 
                 case StereoPlacement::Right:
-                    if (hasRightBands && !cachedRightCurve.isEmpty())
+                    if (hasRightBands && !cachedRightBranches.isEmpty())
                     {
-                        g.setColour(juce::Colour(0x50a78bfa).withAlpha(compositeAlpha * 0.7f));
-                        g.strokePath(cachedRightCurve, juce::PathStrokeType(3.0f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
-                        g.setColour(juce::Colour(0xffa78bfa).withAlpha(compositeAlpha));
-                        g.strokePath(cachedRightCurve, juce::PathStrokeType(1.5f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+                        float alpha = (isChannelFocused ? 1.0f : (isOtherFocused ? 0.22f : 0.88f)) * compositeAlpha;
+                        float strokeW = isChannelFocused ? 1.8f : 1.3f;
+                        strokeBranchedChannel(cachedRightBranches, juce::Colour(0xffa78bfa), alpha, strokeW, isChannelFocused);
                     }
                     break;
 
@@ -1787,37 +1949,34 @@ void EQCurveComponent::drawCurves(juce::Graphics& g, juce::Rectangle<float> boun
             StereoPlacement::Right
         };
 
-        // Draw background channels first
+        // Draw non-focused channels first (starting with Stereo spine)
         for (int placement : drawOrder)
         {
-            if (placement != priorityPlacement)
+            if (placement != focusPlacement)
                 drawChannelStroke(placement);
         }
 
-        // Draw prioritized (hovered/selected) channel curve last so it sits on top
-        if (priorityPlacement >= 0)
-            drawChannelStroke(priorityPlacement);
+        // Draw focused channel curve last so it sits cleanly on top
+        if (focusPlacement >= 0)
+            drawChannelStroke(focusPlacement);
     }
 
-    // Subtle individual curve highlight for selected/hovered band (when not actively dragging/focusing)
-    if (!isFocusMode && previewSelectedBand >= 0 && !selectedBandCurve.isEmpty())
+    // ── Layer 2B: Thin individual contour passing through selected / hovered band nodes ──
+    for (const auto& entry : cachedBandIndividualFills)
     {
-        auto selCol = getBandColour(previewSelectedBand);
-        bool selBypassed = isGlobalBypassed || bandParams[static_cast<size_t>(previewSelectedBand)].isBypassed;
-        float selAlphaScale = selBypassed ? 0.45f : 1.0f;
+        if (isFocusMode && entry.bandIndex == activeInteractingBand)
+            continue;
 
-        juce::ColourGradient selFillGradUp(selCol.withAlpha(0.16f * selAlphaScale), 0.0f, bounds.getY() + 10.0f,
-                                           selCol.withAlpha(0.01f), 0.0f, zeroY, false);
-        g.setGradientFill(selFillGradUp);
-        g.fillPath(selectedBandFill);
+        bool isSel = (std::find(selectedBands.begin(), selectedBands.end(), entry.bandIndex) != selectedBands.end());
+        bool isHov = (entry.bandIndex == hoveredBand);
+        if (!(isSel || isHov) || entry.curve.isEmpty())
+            continue;
 
-        juce::ColourGradient selFillGradDown(selCol.withAlpha(0.14f * selAlphaScale), 0.0f, zeroY,
-                                             selCol.withAlpha(0.01f), 0.0f, bounds.getBottom(), false);
-        g.setGradientFill(selFillGradDown);
-        g.fillPath(selectedBandFill);
+        auto selCol = getBandColour(entry.bandIndex);
+        float selAlphaScale = (isGlobalBypassed || entry.isBypassed) ? 0.45f : 1.0f;
 
-        g.setColour(selCol.withAlpha(0.65f * selAlphaScale));
-        g.strokePath(selectedBandCurve, juce::PathStrokeType(1.4f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
+        g.setColour(selCol.withAlpha(0.70f * selAlphaScale));
+        g.strokePath(entry.curve, juce::PathStrokeType(1.1f, juce::PathStrokeType::beveled, juce::PathStrokeType::rounded));
     }
 
     // Highlight actively dragged/adjusted band with vibrant curve & fill gradient (FabFilter micro-interaction)
@@ -2170,6 +2329,18 @@ void EQCurveComponent::drawNodes(juce::Graphics& g)
     g.setFont(MontserratFont::getFont(10.5f, true));
     bool isGlobalBypassed = (cachedBypassParam != nullptr ? cachedBypassParam->load() > 0.5f : false);
 
+    bool hasNonStereo = (hasMidBands || hasSideBands || hasLeftBands || hasRightBands);
+    int soloBand = processor.getSoloBand();
+    int focusBand = (draggingBand >= 0) ? draggingBand
+                  : (wheelHighlightTimer > 0 ? wheelHighlightBand
+                  : (soloBand >= 0 ? soloBand
+                  : (hoveredBand >= 0 ? hoveredBand : selectedBand)));
+    int focusPlacement = (focusBand >= 0 && focusBand < maxBands &&
+                          focusBand < static_cast<int>(bandParams.size()) &&
+                          bandParams[static_cast<size_t>(focusBand)].isUsed)
+                       ? bandParams[static_cast<size_t>(focusBand)].stereoPlacement
+                       : -1;
+
     for (int i = 0; i < maxBands; ++i)
     {
         if (i >= static_cast<int>(bandParams.size()))
@@ -2184,9 +2355,13 @@ void EQCurveComponent::drawNodes(juce::Graphics& g)
         bool isSelected = (std::find(selectedBands.begin(), selectedBands.end(), i) != selectedBands.end());
         bool isHovered = (i == hoveredBand);
 
-        // When bypassed (globally or per-band), dim the nodes noticeably
+        // When bypassed (globally or per-band), dim the nodes noticeably;
+        // when focusing a specific channel in mixed routing, dim non-focused channel nodes subtly.
         bool isDimmed = isGlobalBypassed || bp.isBypassed;
-        float alpha = isDimmed ? 0.35f : 1.0f;
+        bool isChannelDimmed = (hasNonStereo && focusPlacement >= 0 &&
+                                bp.stereoPlacement != focusPlacement &&
+                                !isSelected && !isHovered);
+        float alpha = isDimmed ? 0.35f : (isChannelDimmed ? 0.55f : 1.0f);
 
         // Pop-in scale animation and subtle hover radius expansion (Requirement 2)
         float scale = animatedBands[static_cast<size_t>(i)].isInitialized ? animatedBands[static_cast<size_t>(i)].nodeScale : 1.0f;
@@ -2214,11 +2389,11 @@ void EQCurveComponent::drawNodes(juce::Graphics& g)
         else
         {
             // Solid active band handle dot
-            g.setColour(col);
+            g.setColour(col.withAlpha(alpha));
             g.fillEllipse(nodeRect);
 
             // Crisp white border
-            g.setColour(juce::Colours::white);
+            g.setColour(juce::Colours::white.withAlpha(alpha));
             g.drawEllipse(nodeRect, 1.5f);
         }
 
